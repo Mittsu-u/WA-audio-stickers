@@ -83,6 +83,12 @@
   summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
   .logbox { max-height: 150px; overflow: auto; font: 11px/1.35 ui-monospace, Consolas, monospace; background: var(--bg); padding: 6px 8px; border-radius: 6px; white-space: pre-wrap; margin-top: 6px; }
   .logbox .e { color: var(--err); } .logbox .w { color: var(--warn); }
+  .crop-row { display: flex; gap: 14px; align-items: flex-start; flex-wrap: wrap; margin: 8px 0 4px; }
+  .crop-ed { display: block; touch-action: none; user-select: none; cursor: crosshair; border-radius: 6px; background: #000; }
+  .crop-side { display: flex; flex-direction: column; gap: 4px; }
+  .crop-out { width: 150px; height: 150px; border-radius: 8px; background: repeating-conic-gradient(#bbb 0 25%, #eee 0 50%) 50% / 18px 18px; }
+  .crop-empty { padding: 18px 10px; text-align: center; border: 1px dashed var(--line); border-radius: 8px; }
+  input[type=range] { width: 170px; accent-color: var(--accent); vertical-align: middle; }
   `;
 
   function h(tag, props, ...children) {
@@ -416,6 +422,262 @@
 
     // Formato: encuadre + (opcional) tabla de resolución × fps.
     // getParams() devuelve { visual, audio, fit } o null si faltan datos.
+    // ------------------------------------------------------------ editor de encuadre
+    // Muestra un cuadro de la fuente con un rectángulo de recorte: arrastrar para moverlo, esquinas
+    // y bordes para cambiar su tamaño, rueda o barra para el zoom, y proporciones fijas o libre.
+    // El recorte se guarda en fracciones (0..1) de la imagen original.
+    function makeCropper({ getVisual, getFit, onChange }) {
+      const DPR = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+      const MAX_W = 400, MAX_H = 280, OUT = 150, MIN = 14, HIT = 10;
+      const ASPECTS = [["libre", "Libre", 0], ["1:1", "1:1", 1], ["4:3", "4:3", 4 / 3], ["3:4", "3:4", 3 / 4], ["16:9", "16:9", 16 / 9], ["9:16", "9:16", 9 / 16]];
+      const ASPECT_KEY = "waas-recorte-proporcion";
+      const OPEN_KEY = "waas-recorte-abierto";
+      const st = { bmp: null, ow: 0, oh: 0, dw: 0, dh: 0, vkey: null, fkey: null, crop: { x: 0, y: 0, w: 1, h: 1 }, aspect: store.get(ASPECT_KEY, "libre"), tok: 0, timer: 0, drag: null };
+      if (!ASPECTS.some((a) => a[0] === st.aspect)) st.aspect = "libre";
+
+      const ed = h("canvas", { class: "crop-ed" });
+      const edCtx = ed.getContext("2d");
+      const out = h("canvas", { class: "crop-out", width: OUT * DPR, height: OUT * DPR });
+      const outCtx = out.getContext("2d");
+      const info = h("div", { class: "muted", style: "max-width:150px" });
+      const empty = h("div", { class: "muted crop-empty" }, "Elige un archivo para ver el encuadre.");
+      const zoom = h("input", { type: "range", min: 1, max: 8, step: 0.01, value: 1 });
+      const zoomLbl = h("span", { class: "muted" }, "1.0×");
+      const aspBtns = ASPECTS.map(([id, label]) => h("button", { textContent: label, onclick: () => setAspect(id) }));
+      const resetBtn = h("button", { class: "sec", textContent: "Restablecer" });
+      const editor = h("div", { style: "display:none" },
+        h("div", { class: "crop-row" }, ed, h("div", { class: "crop-side" }, h("div", { class: "muted" }, "Así se verá el sticker"), out, info)),
+        h("div", { class: "row" }, h("span", null, "Forma del recorte"), h("span", { class: "seg" }, aspBtns)),
+        h("div", { class: "row" }, h("span", null, "Zoom"), zoom, zoomLbl, resetBtn),
+        h("div", { class: "muted" }, "Arrastra el recuadro para moverlo, sus esquinas o bordes para cambiar el tamaño, o dibuja uno nuevo fuera de él. La rueda del mouse hace zoom. Si el recorte no es cuadrado, «Ajustar» deja bordes transparentes y «Recortar» llena el cuadro."));
+      const details = h("details", null, h("summary", null, "Mover, hacer zoom o recortar la imagen"), empty, editor);
+      details.open = !!store.get(OPEN_KEY, true);
+      details.addEventListener("toggle", () => { store.set(OPEN_KEY, details.open); sync(); });
+
+      const ratio = () => (ASPECTS.find((a) => a[0] === st.aspect) || ASPECTS[0])[2];
+      // Proporción en píxeles de pantalla: la imagen se muestra sin deformar, así que es la misma que en el original.
+      const rect = () => ({ x: st.crop.x * st.dw, y: st.crop.y * st.dh, w: st.crop.w * st.dw, h: st.crop.h * st.dh });
+      const isFull = () => st.crop.x <= 1e-4 && st.crop.y <= 1e-4 && st.crop.w >= 0.9999 && st.crop.h >= 0.9999;
+      const maxFor = (r) => (r ? (st.dw / st.dh > r ? { w: st.dh * r, h: st.dh } : { w: st.dw, h: st.dw / r }) : { w: st.dw, h: st.dh });
+      const fullCrop = (r) => {
+        if (!r || !st.dw) return { x: 0, y: 0, w: 1, h: 1 };
+        const m = maxFor(r);
+        return { x: (1 - m.w / st.dw) / 2, y: (1 - m.h / st.dh) / 2, w: m.w / st.dw, h: m.h / st.dh };
+      };
+
+      function setRect(R, notify = true) {
+        let { x, y, w, h: hh } = R;
+        w = Math.max(MIN, Math.min(st.dw, w)); hh = Math.max(MIN, Math.min(st.dh, hh));
+        x = Math.max(0, Math.min(st.dw - w, x)); y = Math.max(0, Math.min(st.dh - hh, y));
+        st.crop = { x: x / st.dw, y: y / st.dh, w: w / st.dw, h: hh / st.dh };
+        if (st.crop.x + st.crop.w > 0.9995 && st.crop.w > 0.9995) { st.crop.x = 0; st.crop.w = 1; }
+        if (st.crop.y + st.crop.h > 0.9995 && st.crop.h > 0.9995) { st.crop.y = 0; st.crop.h = 1; }
+        draw();
+        if (notify) onChange();
+      }
+
+      // Cambia el tamaño manteniendo el centro (o el punto fijo fx, fy) y la forma actual.
+      function scaleRect(factor, fx, fy) {
+        const R = rect();
+        const rr = R.w / R.h;
+        const m = maxFor(rr);
+        let w = Math.max(MIN * Math.max(1, rr), Math.min(m.w, R.w * factor));
+        const hh = w / rr;
+        if (hh < MIN) w = MIN * rr;
+        const px = fx == null ? R.x + R.w / 2 : fx, py = fy == null ? R.y + R.h / 2 : fy;
+        const ax = (px - R.x) / R.w, ay = (py - R.y) / R.h;
+        setRect({ x: px - ax * w, y: py - ay * (w / rr), w, h: w / rr });
+      }
+
+      function setAspect(id) {
+        st.aspect = id;
+        store.set(ASPECT_KEY, id);
+        const r = ratio();
+        if (st.bmp && r) {
+          const R = rect();
+          const m = maxFor(r);
+          let w = Math.min(m.w, Math.sqrt(R.w * R.h * r));
+          const hh = w / r;
+          setRect({ x: R.x + R.w / 2 - w / 2, y: R.y + R.h / 2 - hh / 2, w, h: hh });
+        } else draw();
+      }
+
+      resetBtn.addEventListener("click", () => { if (!st.bmp) return; st.crop = fullCrop(ratio()); draw(); onChange(); });
+      zoom.addEventListener("input", () => {
+        if (!st.bmp) return;
+        const R = rect();
+        const m = maxFor(R.w / R.h);
+        scaleRect((m.w / +zoom.value) / R.w);
+      });
+
+      // ---- ratón / dedo
+      const pt = (e) => { const b = ed.getBoundingClientRect(); return { x: Math.max(0, Math.min(st.dw, e.clientX - b.left)), y: Math.max(0, Math.min(st.dh, e.clientY - b.top)) }; };
+      function hit(p) {
+        const R = rect();
+        const nearL = Math.abs(p.x - R.x) <= HIT, nearR = Math.abs(p.x - (R.x + R.w)) <= HIT;
+        const nearT = Math.abs(p.y - R.y) <= HIT, nearB = Math.abs(p.y - (R.y + R.h)) <= HIT;
+        const inX = p.x >= R.x - HIT && p.x <= R.x + R.w + HIT, inY = p.y >= R.y - HIT && p.y <= R.y + R.h + HIT;
+        if (nearT && nearL) return "nw"; if (nearT && nearR) return "ne";
+        if (nearB && nearL) return "sw"; if (nearB && nearR) return "se";
+        if (!ratio()) {
+          if (nearT && inX) return "n"; if (nearB && inX) return "s";
+          if (nearL && inY) return "w"; if (nearR && inY) return "e";
+        }
+        if (p.x > R.x && p.x < R.x + R.w && p.y > R.y && p.y < R.y + R.h) return "move";
+        return "new";
+      }
+      const CURSOR = { nw: "nwse-resize", se: "nwse-resize", ne: "nesw-resize", sw: "nesw-resize", n: "ns-resize", s: "ns-resize", e: "ew-resize", w: "ew-resize", move: "move", new: "crosshair" };
+
+      // Esquina o borde: el lado opuesto queda fijo.
+      function resize(mode, p, R0) {
+        const r = ratio();
+        let x0 = R0.x, y0 = R0.y, x1 = R0.x + R0.w, y1 = R0.y + R0.h;
+        if (mode === "new") {
+          const a = st.drag.start;
+          mode = (p.y < a.y ? "n" : "s") + (p.x < a.x ? "w" : "e");
+          x0 = x1 = a.x; y0 = y1 = a.y;
+        }
+        const W = mode.includes("w"), E = mode.includes("e"), N = mode.includes("n"), S = mode.includes("s");
+        if (!r) {
+          if (W) x0 = Math.min(p.x, x1 - MIN); if (E) x1 = Math.max(p.x, x0 + MIN);
+          if (N) y0 = Math.min(p.y, y1 - MIN); if (S) y1 = Math.max(p.y, y0 + MIN);
+          return setRect({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+        }
+        // Con proporción fija: se ancla la esquina opuesta y el tamaño sigue al lado más estirado.
+        const ax = W ? x1 : x0, ay = N ? y1 : y0;
+        let w = Math.max(MIN, Math.abs(p.x - ax)), hh = Math.max(MIN, Math.abs(p.y - ay));
+        if (w / hh > r) hh = w / r; else w = hh * r;
+        const maxW = W ? ax : st.dw - ax, maxH = N ? ay : st.dh - ay;
+        if (w > maxW) { w = maxW; hh = w / r; }
+        if (hh > maxH) { hh = maxH; w = hh * r; }
+        setRect({ x: W ? ax - w : ax, y: N ? ay - hh : ay, w, h: hh });
+      }
+
+      ed.addEventListener("pointerdown", (e) => {
+        if (!st.bmp || G.busy) return;
+        e.preventDefault();
+        const p = pt(e);
+        st.drag = { mode: hit(p), start: p, R0: rect() };
+        ed.setPointerCapture(e.pointerId);
+      });
+      ed.addEventListener("pointermove", (e) => {
+        if (!st.bmp) return;
+        const p = pt(e);
+        if (!st.drag) { ed.style.cursor = CURSOR[hit(p)]; return; }
+        const { mode, start, R0 } = st.drag;
+        if (mode === "move") setRect({ ...R0, x: R0.x + p.x - start.x, y: R0.y + p.y - start.y });
+        else if (mode === "new" && Math.hypot(p.x - start.x, p.y - start.y) < 4) return;
+        else resize(mode, p, R0);
+      });
+      const end = () => { st.drag = null; };
+      ed.addEventListener("pointerup", end);
+      ed.addEventListener("pointercancel", end);
+      ed.addEventListener("wheel", (e) => {
+        if (!st.bmp || G.busy) return;
+        e.preventDefault();
+        const p = pt(e);
+        scaleRect(Math.exp(e.deltaY * 0.0015), p.x, p.y);
+      }, { passive: false });
+
+      // ---- dibujo
+      function draw() {
+        if (!st.bmp) return;
+        const R = rect();
+        edCtx.setTransform(DPR, 0, 0, DPR, 0, 0);
+        edCtx.clearRect(0, 0, st.dw, st.dh);
+        edCtx.drawImage(st.bmp, 0, 0, st.dw, st.dh);
+        edCtx.fillStyle = "rgba(0,0,0,.55)";
+        edCtx.beginPath();
+        edCtx.rect(0, 0, st.dw, st.dh);
+        edCtx.rect(R.x, R.y, R.w, R.h);
+        edCtx.fill("evenodd");
+        edCtx.strokeStyle = "rgba(255,255,255,.35)";
+        edCtx.lineWidth = 1;
+        edCtx.beginPath();
+        for (const k of [1, 2]) {
+          edCtx.moveTo(R.x + (R.w * k) / 3, R.y); edCtx.lineTo(R.x + (R.w * k) / 3, R.y + R.h);
+          edCtx.moveTo(R.x, R.y + (R.h * k) / 3); edCtx.lineTo(R.x + R.w, R.y + (R.h * k) / 3);
+        }
+        edCtx.stroke();
+        edCtx.strokeStyle = "#00a884";
+        edCtx.lineWidth = 2;
+        edCtx.strokeRect(R.x + 1, R.y + 1, R.w - 2, R.h - 2);
+        edCtx.fillStyle = "#fff";
+        const pts = [[R.x, R.y], [R.x + R.w, R.y], [R.x, R.y + R.h], [R.x + R.w, R.y + R.h]];
+        if (!ratio()) pts.push([R.x + R.w / 2, R.y], [R.x + R.w / 2, R.y + R.h], [R.x, R.y + R.h / 2], [R.x + R.w, R.y + R.h / 2]);
+        for (const [x, y] of pts) { edCtx.fillRect(x - 4, y - 4, 8, 8); edCtx.strokeRect(x - 4, y - 4, 8, 8); }
+
+        WAAS.drawFrame(outCtx, st.bmp, { fit: getFit(), crop: st.crop }, OUT * DPR);
+
+        const m = maxFor(R.w / R.h);
+        const z = Math.max(1, Math.min(8, m.w / R.w));
+        zoom.value = z;
+        zoomLbl.textContent = z.toFixed(1) + "×";
+        const cw = Math.round(st.crop.w * st.ow), ch = Math.round(st.crop.h * st.oh);
+        info.textContent = isFull() ? `Imagen completa · ${st.ow}×${st.oh} px` : `Recorte: ${cw}×${ch} px del original` + (Math.min(cw, ch) < 256 ? " · poca resolución: se verá borroso" : "");
+        aspBtns.forEach((b, i) => b.classList.toggle("on", ASPECTS[i][0] === st.aspect));
+      }
+
+      function layout() {
+        const s = Math.min(MAX_W / st.ow, MAX_H / st.oh);
+        st.dw = Math.max(1, Math.round(st.ow * s));
+        st.dh = Math.max(1, Math.round(st.oh * s));
+        ed.width = Math.round(st.dw * DPR); ed.height = Math.round(st.dh * DPR);
+        ed.style.width = st.dw + "px"; ed.style.height = st.dh + "px";
+      }
+
+      // Carga el cuadro de muestra cuando cambia la fuente o el inicio del tramo (con espera,
+      // para no leer el video en cada movimiento de las asas).
+      function sync() {
+        const v = getVisual();
+        const fkey = v ? v.kind + "|" + v.file.name + "|" + v.file.size + "|" + v.file.lastModified : null;
+        const vkey = v ? fkey + "|" + (v.kind === "video" ? (+v.start || 0).toFixed(2) : "") : null;
+        if (fkey !== st.fkey) {
+          st.fkey = fkey;
+          const hadCrop = !isFull();
+          st.crop = { x: 0, y: 0, w: 1, h: 1 };
+          st.bmp && st.bmp.close();
+          st.bmp = null; st.vkey = null;
+          editor.style.display = "none";
+          empty.style.display = "";
+          empty.textContent = v ? "Cargando el cuadro…" : "Elige un archivo para ver el encuadre.";
+          if (hadCrop) onChange();
+        }
+        if (!v || !details.open || vkey === st.vkey) return;
+        st.vkey = vkey;
+        clearTimeout(st.timer);
+        const tok = ++st.tok;
+        st.timer = setTimeout(async () => {
+          try {
+            const r = await WAAS.previewFrame(v);
+            if (tok !== st.tok) { r.bitmap.close(); return; }
+            const first = !st.bmp;
+            st.bmp && st.bmp.close();
+            st.bmp = r.bitmap; st.ow = r.width; st.oh = r.height;
+            layout();
+            if (first && ratio()) { st.crop = fullCrop(ratio()); onChange(); }
+            empty.style.display = "none";
+            editor.style.display = "";
+            draw();
+          } catch (e) {
+            if (tok !== st.tok) return;
+            log("warn", "encuadre:vista-previa", e);
+            empty.style.display = ""; editor.style.display = "none";
+            empty.textContent = "No se pudo mostrar el cuadro: " + (e && e.message ? e.message : e);
+            st.vkey = null;
+          }
+        }, st.bmp ? 250 : 0);
+      }
+
+      return {
+        el: details,
+        sync,
+        draw,
+        get crop() { return isFull() ? null : { ...st.crop }; },
+        setBusy(b) { resetBtn.disabled = zoom.disabled = b; aspBtns.forEach((x) => { x.disabled = b; }); },
+      };
+    }
+
     function makeFormat({ getParams, grid = true, sync = true, still = false, extras = [] }) {
       const f = { mode: "ajustar", an: null, anKey: null, sel: null };
       const segAjustar = h("button", { textContent: "Ajustar (bordes transparentes)", class: "on" });
@@ -435,7 +697,22 @@
         h("span", null, "★ recomendada · valores en KB"));
       const syncNum = h("input", { type: "number", min: 0, max: 1000, step: 10, value: store.get("waas-compensacion-ms", 0) });
       syncNum.addEventListener("change", () => { store.set("waas-compensacion-ms", +syncNum.value || 0); api.onUpdate(); });
+      const volSel = h("select", null,
+        h("option", { value: "original", textContent: "Original (sin cambios)" }),
+        h("option", { value: "normal", textContent: "Normal (recomendado)" }),
+        h("option", { value: "alto", textContent: "Alto" }),
+        h("option", { value: "max", textContent: "Muy alto" }));
+      volSel.value = store.get("waas-volumen", "normal");
+      if (!volSel.value) volSel.value = "normal";
+      volSel.addEventListener("change", () => { store.set("waas-volumen", volSel.value); api.onUpdate(); });
       const stillChk = h("input", { type: "checkbox", onchange: () => api.onUpdate() });
+      const cropper = makeCropper({
+        getVisual: () => { const p = getParams(); return p ? p.visual : null; },
+        getFit: () => f.mode,
+        onChange: () => api.onUpdate(),
+      });
+      // Encuadre completo que recibe la conversión: modo + recorte (null = imagen completa).
+      const framing = () => ({ fit: f.mode, crop: cropper.crop });
       const advRows = [];
       if (sync) advRows.push(h("div", { class: "row" }, h("span", null, "Compensar desfase (ms)"), syncNum,
         h("span", { class: "muted" }, "Normalmente 0. Si en algún celular el audio va atrasado, la imagen esperará este tiempo.")));
@@ -451,7 +728,7 @@
         if (!p) return null;
         const v = p.visual;
         const followsAudio = v.kind === "image" || p.fit !== "independiente";
-        return JSON.stringify([v.kind, fileId(v.file), v.start, v.dur, followsAudio ? p.fit : "", followsAudio ? +p.audio.dur.toFixed(3) : "", f.mode]);
+        return JSON.stringify([v.kind, fileId(v.file), v.start, v.dur, followsAudio ? p.fit : "", followsAudio ? +p.audio.dur.toFixed(3) : "", WAAS.normFraming(framing())]);
       };
       // Clave del resultado: todo lo que cambia el sticker o su audio (el paquete y el autor se aplican al enviar).
       const fullKey = () => {
@@ -490,8 +767,8 @@
         selLbl.textContent = c ? `Elegido: ${c.side} px · ${c.fps} fps · ≈ ${fmtB(c.est)}${c.estado === "baja" ? " (con menos calidad)" : ""}` : "Ninguna combinación cabe en 1 MB: acorta el tramo.";
       };
 
-      segAjustar.addEventListener("click", () => { f.mode = "ajustar"; api.onUpdate(); });
-      segRecortar.addEventListener("click", () => { f.mode = "recortar"; api.onUpdate(); });
+      segAjustar.addEventListener("click", () => { f.mode = "ajustar"; cropper.draw(); api.onUpdate(); });
+      segRecortar.addEventListener("click", () => { f.mode = "recortar"; cropper.draw(); api.onUpdate(); });
       calcBtn.addEventListener("click", async () => {
         const p = getParams();
         if (!p) return;
@@ -500,7 +777,7 @@
         api.onUpdate();
         try {
           const an = await run("analizar", (signal) => WAAS.analyze({
-            ...p, mode: f.mode, signal,
+            ...p, mode: framing(), signal,
             onProgress: (txt, frac) => { calcInfo.textContent = txt; api.setProgress(frac); },
           }));
           f.an = an; f.anKey = k;
@@ -514,7 +791,9 @@
         api.onUpdate();
       });
 
-      const body = [...extras, h("div", { class: "row" }, h("span", null, "Encuadre"), h("span", { class: "seg" }, segAjustar, segRecortar))];
+      const body = [...extras, h("div", { class: "row" }, h("span", null, "Encuadre"), h("span", { class: "seg" }, segAjustar, segRecortar)), cropper.el,
+        h("div", { class: "row" }, h("span", null, "Volumen del audio"), volSel,
+          h("span", { class: "muted" }, "Sube el audio sin saturarlo. Usa «Alto» o «Muy alto» si aún se oye bajo."))];
       if (grid) body.push(h("div", { class: "row" }, calcBtn, calcInfo), calcBar, staleLbl, gridHost, selLbl, legend);
       if (advanced) body.push(advanced);
 
@@ -529,7 +808,9 @@
           gridHost.style.opacity = stale ? ".35" : "";
           gridHost.style.pointerEvents = stale ? "none" : "";
           calcBtn.disabled = G.busy || !has;
-          segAjustar.disabled = segRecortar.disabled = G.busy;
+          segAjustar.disabled = segRecortar.disabled = volSel.disabled = G.busy;
+          cropper.setBusy(G.busy);
+          cropper.sync();
           segAjustar.classList.toggle("on", f.mode === "ajustar");
           segRecortar.classList.toggle("on", f.mode === "recortar");
         },
@@ -537,12 +818,12 @@
         get ready() { return grid ? fresh() && !!f.sel : !!getParams(); },
         reset,
         fullKey,
-        options: () => ({ syncMs: sync ? +syncNum.value || 0 : 0, still: still && stillChk.checked }),
+        options: () => ({ syncMs: sync ? +syncNum.value || 0 : 0, still: still && stillChk.checked, volume: volSel.value || "normal" }),
         // Devuelve el análisis y la combinación para crear. Sin tabla se analiza en el momento.
         async prepare(signal, onProgress) {
           const p = getParams();
           if (grid) return { an: f.an, side: f.sel.side, fps: f.sel.fps, audio: p.audio, temp: false };
-          const an = await WAAS.analyze({ ...p, mode: f.mode, signal, onProgress });
+          const an = await WAAS.analyze({ ...p, mode: framing(), signal, onProgress });
           return { an, side: an.auto.side, fps: an.auto.fps, audio: p.audio, temp: true };
         },
       };

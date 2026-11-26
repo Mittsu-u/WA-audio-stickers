@@ -19,7 +19,10 @@
   // Preferencia para la opción automática: la fluidez pesa más que la resolución (en pantalla un
   // sticker es pequeño), pero sin bajar de ~160 px salvo que no quede otra.
   // Más de 20 fps casi no suma (solo desempata); bajar de 192 px penaliza.
-  const FPS_SCORE = { 30: 101, 25: 100.5, 20: 100, 15: 80, 12: 55, 10: 40, 8: 25, 6: 12, 5: 5 };
+  // Corrección: la opción recomendada ya no elige 25–30 fps. En muchos celulares WhatsApp no
+  // alcanza a decodificar 512 px a 30 fps: la animación se atrasa respecto al audio y se traba
+  // al repetirse. 20 fps se ve igual de fluido en un sticker y pesa un tercio menos de decodificar.
+  const FPS_SCORE = { 30: 94, 25: 97, 20: 100, 15: 80, 12: 55, 10: 40, 8: 25, 6: 12, 5: 5 };
   function score(side, fps) {
     return (FPS_SCORE[fps] || 0) + (40 * side) / 512 - (side < 192 ? (192 - side) / 3 : 0);
   }
@@ -95,13 +98,67 @@
   const srcW = (s) => s.videoWidth || s.displayWidth || s.width;
   const srcH = (s) => s.videoHeight || s.displayHeight || s.height;
 
-  function drawFrame(ctx, v, mode, side) {
-    const vw = srcW(v), vh = srcH(v);
-    ctx.clearRect(0, 0, side, side);
-    const s = mode === "recortar" ? Math.max(side / vw, side / vh) : Math.min(side / vw, side / vh);
-    const w = vw * s, h = vh * s;
-    ctx.drawImage(v, (side - w) / 2, (side - h) / 2, w, h);
+  // Encuadre: "ajustar" | "recortar" o { fit, crop: { x, y, w, h } } con el recorte en fracciones
+  // (0..1) de la imagen original. Sin recorte se usa la imagen completa, como antes.
+  function normFraming(mode) {
+    const m = mode && typeof mode === "object" ? mode : { fit: mode };
+    const fit = m.fit === "recortar" ? "recortar" : "ajustar";
+    let crop = m.crop || null;
+    if (crop) {
+      const c = (x) => Math.max(0, Math.min(1, +x || 0));
+      const x = c(crop.x), y = c(crop.y);
+      const w = Math.max(0.01, Math.min(1 - x, +crop.w || 1)), h = Math.max(0.01, Math.min(1 - y, +crop.h || 1));
+      crop = x <= 1e-4 && y <= 1e-4 && w >= 0.9999 && h >= 0.9999 ? null : { x, y, w, h };
+    }
+    return { fit, crop };
   }
+  WAAS.normFraming = normFraming;
+
+  function drawFrame(ctx, v, mode, side) {
+    const { fit, crop } = normFraming(mode);
+    const vw = srcW(v), vh = srcH(v);
+    const sx = crop ? crop.x * vw : 0, sy = crop ? crop.y * vh : 0;
+    const sw = crop ? crop.w * vw : vw, sh = crop ? crop.h * vh : vh;
+    ctx.clearRect(0, 0, side, side);
+    const s = fit === "recortar" ? Math.max(side / sw, side / sh) : Math.min(side / sw, side / sh);
+    const w = sw * s, h = sh * s;
+    ctx.drawImage(v, sx, sy, sw, sh, (side - w) / 2, (side - h) / 2, w, h);
+  }
+  WAAS.drawFrame = drawFrame;
+
+  // Cuadro de muestra para el editor de encuadre: el del inicio del tramo (video), el primero
+  // (GIF) o la imagen. Devuelve { bitmap (máximo ~720 px de lado), width, height (tamaño original) }.
+  async function previewFrame(visual) {
+    const MAXP = 720;
+    const fit = async (src) => {
+      const w = srcW(src), h = srcH(src), s = Math.min(1, MAXP / Math.max(w, h));
+      const bitmap = await createImageBitmap(src, { resizeWidth: Math.max(1, Math.round(w * s)), resizeHeight: Math.max(1, Math.round(h * s)), resizeQuality: "medium" });
+      return { bitmap, width: w, height: h };
+    };
+    if (visual.kind === "video") {
+      const v = await loadVideo(visual.file);
+      try {
+        const offset = v._waasOffset || 0;
+        await seek(v, Math.min(Math.max(0, v.duration - 0.001), offset + (visual.start || 0) + 0.001));
+        if (!v.videoWidth) throw new Error("El video no tiene imagen");
+        return await fit(v);
+      } finally {
+        URL.revokeObjectURL(v._waasUrl);
+        v.removeAttribute("src");
+        v.load();
+      }
+    }
+    if (visual.kind === "gif") {
+      const dec = await openDecoder(visual.file);
+      try {
+        const { image } = await dec.decode({ frameIndex: 0 });
+        try { return await fit(image); } finally { image.close(); }
+      } finally { dec.close(); }
+    }
+    const bmp = await createImageBitmap(visual.file);
+    try { return await fit(bmp); } finally { bmp.close(); }
+  }
+  WAAS.previewFrame = previewFrame;
 
   async function probeVideo(file) {
     const v = await loadVideo(file);
@@ -480,14 +537,17 @@
   }
 
   // Elige qué cuadros capturados usar para un fps y cuánto dura cada uno.
-  function plan(nCaptured, dur, fps, captureFps) {
-    const totalMs = Math.round(dur * 1000);
-    const count = Math.max(1, Math.round(dur * fps));
+  // totalMs (opcional) fija la duración exacta de la animación (para igualarla al audio codificado).
+  function plan(nCaptured, dur, fps, captureFps, totalMs = Math.round(dur * 1000)) {
+    const count = Math.max(1, Math.round((totalMs / 1000) * fps));
     const out = [];
     for (let k = 0; k < count; k++) {
       const startMs = Math.round((k * 1000) / fps);
       const endMs = k === count - 1 ? totalMs : Math.min(totalMs, Math.round(((k + 1) * 1000) / fps));
-      const idx = Math.min(nCaptured - 1, Math.round((k * captureFps) / fps));
+      // Corrección: se usa el cuadro capturado más cercano al *centro* del intervalo que se muestra.
+      // Antes se tomaba el del inicio, así que con pocos fps la imagen iba hasta medio cuadro
+      // atrasada respecto al audio (≈ 83 ms a 5 fps, ≈ 25 ms a 15 fps): el desfase cambiaba con los fps.
+      const idx = Math.max(0, Math.min(nCaptured - 1, Math.round(((k + 0.5) * captureFps) / fps - 0.5 - 1e-6)));
       out.push({ idx, durationMs: Math.max(1, endMs - startMs) });
     }
     return out;
@@ -495,11 +555,11 @@
 
   // Codifica el sticker para un lado y fps dados. Empieza con la calidad del lado y la baja
   // solo si hace falta para no pasar de 1 MB.
-  async function encodeWebp(an, side, fps, exifMeta, { onProgress, signal, syncMs = 0, still = false }) {
+  async function encodeWebp(an, side, fps, exifMeta, { onProgress, signal, syncMs = 0, still = false, totalMs }) {
     const { frames, dur, captureFps } = an;
     const canvas = new OffscreenCanvas(side, side);
     const ctx = canvas.getContext("2d");
-    const p = plan(frames.length, dur, fps, captureFps);
+    const p = plan(frames.length, dur, fps, captureFps, totalMs || Math.round(dur * 1000));
     const qStart = Q_BY_SIDE[side] || 0.5;
     const qList = [];
     for (let q = qStart; q >= Q_MIN - 1e-9; q -= 0.1) qList.push(+q.toFixed(2));
@@ -530,7 +590,19 @@
         if (onProgress && k % 10 === 0) onProgress(`Codificando (${side} px, ${fps} fps, calidad ${Math.round(q * 100)}) ${k + 1}/${p.length}`, (k + 1) / p.length);
       }
       // Compensación de desfase: el primer cuadro se muestra syncMs más, para que la imagen espere al audio.
-      if (syncMs > 0 && !still) out[0] = { ...out[0], durationMs: out[0].durationMs + syncMs };
+      // Corrección: antes eso alargaba la animación y en cada repetición del bucle quedaba
+      // syncMs más larga que el audio (la imagen se "paraba" y el desfase crecía). Ahora se
+      // recorta lo mismo del final para que la animación siga durando exactamente lo que el audio.
+      if (syncMs > 0 && !still && out.length > 1) {
+        out[0] = { ...out[0], durationMs: out[0].durationMs + syncMs };
+        let cut = syncMs;
+        while (cut > 0 && out.length > 1) {
+          const last = out[out.length - 1];
+          if (last.durationMs > cut) { out[out.length - 1] = { ...last, durationMs: last.durationMs - cut }; cut = 0; }
+          else { cut -= last.durationMs; out.pop(); }
+        }
+        if (cut > 0) out[0] = { ...out[0], durationMs: Math.max(1, out[0].durationMs - cut) };
+      }
       const bytes = still ? buildStillWebp(out[0], exifWhatsApp(exifMeta), side) : buildAnimatedWebp(out, exifWhatsApp(exifMeta), side);
       attempts.push({ q, bytes: bytes.length, cuadros: out.length });
       best = { bytes, side, fps, q, frames: out.length };
@@ -621,11 +693,115 @@
     return pcm;
   }
 
+  // ---------------------------------------------------------------- volumen
+  // Corrección: antes el audio se enviaba tal cual. La mezcla a mono promedia los canales
+  // (0.5·(L+R)) y WhatsApp reproduce los stickers bajito, así que el resultado sonaba
+  // más bajo que el original. Ahora se mide el volumen medio del tramo, se sube hasta un
+  // objetivo y un limitador con anticipación evita que los picos saturen.
+  const VOLUME_TARGETS = { original: null, normal: -16, alto: -13, max: -10 }; // dBFS RMS
+  const LIMIT_CEIL = 0.891;   // -1 dBFS: margen para que el decodificador no recorte
+  const MAX_BOOST_DB = 30;    // no amplificar silencio/ruido sin límite
+
+  // Volumen medio en dBFS ignorando los tramos casi en silencio (ventanas de 400 ms cada 100 ms,
+  // como EBU R128, para que golpes muy cortos no dominen la medición).
+  function loudnessDb(pcm) {
+    const W = Math.min(pcm.length, Math.round(0.4 * SAMPLE_RATE));
+    const HOP = Math.max(1, Math.round(0.1 * SAMPLE_RATE));
+    if (W < 1) return -Infinity;
+    const sq = new Float64Array(pcm.length + 1);
+    for (let i = 0; i < pcm.length; i++) sq[i + 1] = sq[i] + pcm[i] * pcm[i];
+    const blocks = [];
+    for (let i = 0; i + W <= pcm.length; i += HOP) blocks.push((sq[i + W] - sq[i]) / W);
+    const ABS_GATE = Math.pow(10, -60 / 10);
+    let loud = blocks.filter((p) => p > ABS_GATE);
+    if (!loud.length) return -Infinity;
+    // Puerta relativa (como EBU R128): descarta bloques 15 dB por debajo de la media.
+    const mean0 = loud.reduce((a, b) => a + b, 0) / loud.length;
+    const rel = loud.filter((p) => p > mean0 * Math.pow(10, -15 / 10));
+    if (rel.length) loud = rel;
+    const mean = loud.reduce((a, b) => a + b, 0) / loud.length;
+    return 10 * Math.log10(mean);
+  }
+
+  // Limitador con anticipación: la ganancia baja *antes* de cada pico y se recupera despacio.
+  function limit(pcm, ceil = LIMIT_CEIL, lookMs = 5, releaseMs = 120) {
+    const n = pcm.length;
+    const L = Math.max(1, Math.round((lookMs / 1000) * SAMPLE_RATE));
+    const need = new Float32Array(n);
+    let any = false;
+    for (let i = 0; i < n; i++) {
+      const a = Math.abs(pcm[i]);
+      need[i] = a > ceil ? ceil / a : 1;
+      if (a > ceil) any = true;
+    }
+    if (!any) return pcm;
+    // m[j] = mínimo de need en [j, j+L-1] (deque monótona)
+    const m = new Float32Array(n);
+    const dq = new Int32Array(n);
+    let h = 0, t = 0;
+    for (let i = n - 1; i >= 0; i--) {
+      while (t > h && need[dq[t - 1]] >= need[i]) t--;
+      dq[t++] = i;
+      while (dq[h] > i + L - 1) h++;
+      m[i] = need[dq[h]];
+    }
+    // Recuperación suave (nunca por encima de m, así sigue siendo segura).
+    const k = 1 - Math.exp(-1 / ((releaseMs / 1000) * SAMPLE_RATE));
+    let r = 1;
+    for (let i = 0; i < n; i++) { r = Math.min(m[i], r + (1 - r) * k); m[i] = r; }
+    // Media móvil de largo L: suaviza la bajada sin pasar del valor necesario.
+    let acc = 0;
+    const out = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      acc += m[i];
+      if (i >= L) acc -= m[i - L];
+      const g = i >= L - 1 ? acc / L : Math.min(acc / (i + 1), m[i]);
+      let y = pcm[i] * g;
+      if (y > ceil) y = ceil; else if (y < -ceil) y = -ceil; // red de seguridad
+      out[i] = y;
+    }
+    return out;
+  }
+
+  function adjustVolume(pcm, mode = "normal") {
+    if (!(mode in VOLUME_TARGETS)) mode = "normal";
+    const before = loudnessDb(pcm);
+    let peakIn = 0;
+    for (let i = 0; i < pcm.length; i++) { const a = Math.abs(pcm[i]); if (a > peakIn) peakIn = a; }
+    const target = VOLUME_TARGETS[mode];
+    if (target == null || !isFinite(before)) {
+      log("info", "audio:volumen", { modo: mode, antesDb: isFinite(before) ? +before.toFixed(1) : null, gananciaDb: 0 });
+      return pcm;
+    }
+    // Solo se sube: si el audio ya está más fuerte que el objetivo, se deja como está.
+    const gainDb = Math.max(0, Math.min(MAX_BOOST_DB, target - before));
+    if (gainDb < 0.1) {
+      log("info", "audio:volumen", { modo: mode, objetivoDb: target, antesDb: +before.toFixed(1), gananciaDb: 0, nota: "ya estaba fuerte" });
+      return pcm;
+    }
+    const g = Math.pow(10, gainDb / 20);
+    const boosted = new Float32Array(pcm.length);
+    for (let i = 0; i < pcm.length; i++) boosted[i] = pcm[i] * g;
+    const out = limit(boosted);
+    let peakOut = 0;
+    for (let i = 0; i < out.length; i++) { const a = Math.abs(out[i]); if (a > peakOut) peakOut = a; }
+    const after = loudnessDb(out);
+    log("info", "audio:volumen", {
+      modo: mode, objetivoDb: target, antesDb: +before.toFixed(1), gananciaDb: +gainDb.toFixed(1),
+      despuesDb: +after.toFixed(1), picoAntes: +peakIn.toFixed(3), picoDespues: +peakOut.toFixed(3),
+    });
+    return out;
+  }
+  WAAS._audio = { loudnessDb, limit, adjustVolume, get encodeOpus() { return encodeOpus; }, get buildOggOpus() { return buildOggOpus; }, get plan() { return plan; } }; // para pruebas en dev/
+
   async function encodeOpus(pcm, bitrate = 32000) {
     if (typeof AudioEncoder === "undefined") throw new Error("Este navegador no tiene WebCodecs (AudioEncoder). Usa Chrome o Edge actualizados.");
     const base = { codec: "opus", sampleRate: SAMPLE_RATE, numberOfChannels: 1, bitrate };
     const candidates = [
-      { ...base, bitrateMode: "variable", opus: { frameDuration: 20000, complexity: 10, application: "voip", signal: "voice" } },
+      // "audio" en lugar de "voip"/"voice": el modo voip filtra graves y está afinado para voz,
+      // lo que hace sonar más débil la música y los efectos.
+      { ...base, bitrateMode: "variable", opus: { frameDuration: 20000, complexity: 10, application: "audio" } },
+      { ...base, bitrateMode: "variable", opus: { frameDuration: 20000, complexity: 10 } },
       { ...base, bitrateMode: "variable", opus: { frameDuration: 20000 } },
       base,
     ];
@@ -891,7 +1067,7 @@
   }
 
   // Paso 2: codifica el audio y el sticker con la combinación elegida.
-  async function create(an, { side, fps, syncMs = 0, still = false, audio = null, onProgress, signal, packName = "", publisher = "" }) {
+  async function create(an, { side, fps, syncMs = 0, still = false, volume = "normal", audio = null, onProgress, signal, packName = "", publisher = "" }) {
     if (!an || !an.frames) throw new Error("Primero calcula las opciones del tramo");
     syncMs = Math.max(0, Math.min(1000, Math.round(+syncMs || 0)));
     still = !!still && an.visual.kind === "image";
@@ -911,24 +1087,49 @@
     if ((bitrate / 8) * A.dur > 0.97 * MAX_AUDIO_BYTES) throw new Error(`Con ${Math.round(A.dur)} s el audio no cabe en 1 MB (límite de WhatsApp). Máximo unos ${Math.floor((0.9 * MAX_AUDIO_BYTES * 8) / 12000 / 60)} minutos.`);
     prog("Extrayendo audio…", 0);
     // Un audio aparte se corta donde el usuario quiera: se suaviza el corte para evitar clics.
-    const pcm = await extractAudio(A.file, A.start, A.dur, A.file !== an.visual.file ? 8 : 0);
+    const rawPcm = await extractAudio(A.file, A.start, A.dur, A.file !== an.visual.file ? 8 : 0);
+    checkAbort(signal);
+    prog("Ajustando volumen…", 0.03);
+    let pcm = adjustVolume(rawPcm, volume);
     checkAbort(signal);
     prog("Codificando audio…", 0.05);
-    const { packets, preSkip, config } = await encodeOpus(pcm, bitrate);
+    // Corrección: el audio y la animación no duraban lo mismo. Medido con Chrome y ffmpeg, el
+    // Ogg se decodifica pre-skip (≈6.5 ms) más corto de lo pedido y además el último paquete de
+    // Opus (20 ms = 960 muestras) se rellena; según el reproductor, el audio quedaba ~6 ms más corto
+    // o hasta ~20 ms más largo que la animación, y en bucle la diferencia se sumaba en cada vuelta.
+    // Ahora: (1) se añade el pre-skip al final para no perder el final del audio, (2) se completa
+    // hasta el borde de un paquete para que no haya relleno y (3) la animación toma la duración
+    // real del audio decodificado.
+    const wanted = pcm.length;
+    let enc = await encodeOpus(pcm, bitrate);
+    for (let tries = 0; tries < 2; tries++) {
+      let len = wanted + enc.preSkip;
+      len += (960 - ((len + enc.preSkip) % 960)) % 960;
+      if (len === pcm.length) break;
+      const padded = new Float32Array(len);
+      padded.set(pcm.subarray(0, Math.min(pcm.length, len)));
+      pcm = padded;
+      enc = await encodeOpus(pcm, bitrate);
+    }
+    const { packets, preSkip, config } = enc;
     const ogg = buildOggOpus(packets, preSkip, pcm.length);
     if (ogg.length > MAX_AUDIO_BYTES) throw new Error(`El audio pesa ${Math.round(ogg.length / 1000)} KB (máximo 1000 KB)`);
     const soundSha = await sha256b64(ogg);
     const oggCheck = await verifyOgg(ogg);
     log(oggCheck.ok ? "info" : "error", "audio:ogg", { bytes: ogg.length, paquetes: packets.length, preSkip, config, verificacion: oggCheck, soundSha256: soundSha });
     if (!oggCheck.ok) throw new Error("El audio generado no se puede reproducir: " + oggCheck.error);
+    // Si la animación y el audio deben durar lo mismo, la animación toma la duración real del audio decodificado.
+    const sameLength = an.visual.kind === "image" || an.fit !== "independiente" || Math.abs(an.dur - A.dur) < 0.002;
+    const audioMs = oggCheck.duracion * 1000;
+    const totalMs = sameLength && Math.abs(audioMs - A.dur * 1000) < 60 ? Math.round(audioMs) : Math.round(dur * 1000);
 
     const exifMeta = await stickerMeta({ packName, publisher, soundSha });
-    const w = await encodeWebp(an, side, fps, exifMeta, { onProgress: prog, signal, syncMs, still });
+    const w = await encodeWebp(an, side, fps, exifMeta, { onProgress: prog, signal, syncMs, still, totalMs });
     const info = {
       tipo: an.visual.kind, ajuste: an.fit,
       duracion: dur, duracionAudio: A.dur, segundosAudio: Math.max(1, Math.round(A.dur)),
       fps: an.visual.kind === "image" ? null : w.fps, calidad: w.q, lado: w.side, cuadros: w.frames, isAnimated: !still,
-      compensacionMs: syncMs, webpBytes: w.bytes.length, estimado: cell && cell.est,
+      compensacionMs: syncMs, volumen: volume, duracionAnimMs: totalMs, duracionAudioMs: +audioMs.toFixed(1), webpBytes: w.bytes.length, estimado: cell && cell.est,
       oggBytes: ogg.length, audioKbps: Math.round(bitrate / 1000), soundSha256: soundSha, paquete: exifMeta["sticker-pack-name"] || "", autor: exifMeta["sticker-pack-publisher"] || "",
       msTotal: Math.round(performance.now() - t0),
     };

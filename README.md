@@ -4,13 +4,20 @@
 
 <p align="center">Convierte un video, una imagen o un GIF en un <b>sticker con sonido</b> y envíalo desde <b>WhatsApp Web</b>.<br>Todo se procesa en tu navegador: nada se sube a otro servidor que no sea WhatsApp.</p>
 
-<p align="center"><a href="https://github.com/Shirtep/WA-audio-stickers/releases/latest/download/stickers-con-sonido.zip"><img src="docs/img/boton-descargar.png" width="352" alt="Descargar gratis (ZIP para Chrome, Edge o Brave)"></a></p>
+<p align="center"><a href="https://github.com/Mittsu-u/WA-audio-stickers/releases/latest/download/stickers-con-sonido-mod.zip"><img src="docs/img/boton-descargar.png" width="352" alt="Descargar gratis (ZIP para Chrome, Edge o Brave)"></a></p>
 
 <p align="center"><a href="#instalación"><img src="docs/img/boton-guia.png" width="282" alt="Guía de instalación"></a> <a href="https://ko-fi.com/shirtep"><img src="docs/img/boton-apoyar.png" width="282" alt="Apoyar en Ko-fi"></a></p>
 
 <p align="center"><sub>Gratis y sin fines de lucro. Las donaciones son voluntarias.</sub></p>
 
 > **Aviso:** proyecto personal, **no oficial**, sin relación con WhatsApp ni con Meta. Usa funciones internas de WhatsApp Web que pueden cambiar en cualquier momento, y activa en tu navegador la función de stickers con sonido, que WhatsApp está probando. Úsalo bajo tu propia responsabilidad.
+
+> **Versión modificada por [Mittsu-u](https://github.com/Mittsu-u)**, basada en [Stickers con sonido de Shirtep](https://github.com/Shirtep/WA-audio-stickers) (misma licencia, PolyForm Noncommercial 1.0.0). Cambios:
+> - **Volumen corregido:** el audio se normaliza con limitador (selector "Volumen del audio") y Opus ya no usa el modo de voz.
+> - **Sincronía corregida:** audio y animación duran exactamente lo mismo, "Compensar desfase" ya no alarga el bucle y el desfase ya no depende de los fps.
+> - **Editor de encuadre:** mover, hacer zoom y recortar libremente o con proporciones (1:1, 4:3, 16:9…).
+>
+> Detalles en [extension/CAMBIOS.md](extension/CAMBIOS.md).
 
 ## Instalación
 
